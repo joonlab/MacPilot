@@ -227,13 +227,48 @@ dotnet run --project .\WindowsHelper\src\MacPilot.Windows
 > Windows helper is **LAN/localhost only and unauthenticated by default**, same as macOS. See
 > [docs/WINDOWS.md](docs/WINDOWS.md) for the firewall note and security guidance.
 
-## Security
+## 보안 모델
 
-LAN-only and **unauthenticated by default** — anyone on the same Wi-Fi can connect.
-On a shared network (e.g. a lecture venue), turn on **PIN pairing** from the menu-bar app: a
-phone must enter the shown 6-digit PIN once before it can load the UI or send any input
-(the auth is a same-origin cookie, so the web client is unchanged).
-Keep it on a trusted network and **do not expose port 8765 to the internet.**
+아래는 macOS 헬퍼 코드(`HelperServer`·`HTTPWebSocketConnection`·`Pairing`) 기준입니다. Windows 헬퍼는 [docs/WINDOWS.md](docs/WINDOWS.md) 의 «보안» 절을 보세요.
+
+### 누가 접속할 수 있나
+- 헬퍼는 포트 **8765** 를 맥의 **모든 네트워크 인터페이스**에서 엽니다. 특정 주소로 묶지 않습니다.
+- 그래서 맥에 닿을 수 있는 기기면 접속됩니다. 같은 Wi-Fi·유선 LAN 의 기기, Tailscale 을 켰다면 같은 tailnet 의 기기, 그리고 맥 자신(`localhost`)입니다.
+- 공유기에서 8765 를 포트 포워딩하면 인터넷에서도 닿습니다. **하지 마세요.**
+- 연결은 평문 HTTP·WebSocket 입니다(TLS 없음). 같은 Wi-Fi 에서 패킷을 볼 수 있는 사람은 내용을 볼 수 있습니다. Tailscale 주소로 접속하면 그 구간은 Tailscale(WireGuard)이 암호화합니다.
+
+### 접속하면 할 수 있는 것
+페어링이 꺼져 있으면 접속한 브라우저 누구나 아래를 모두 할 수 있습니다. 사실상 맥 앞에 앉은 것과 같습니다.
+- 마우스·키보드 입력, 글자 입력, 여러 단계 매크로
+- 앱·파일 경로·URL 열기(`/usr/bin/open` 으로 실행)
+- 음량·화면 밝기 조절
+- 덱 읽기·덮어쓰기(`~/Library/Application Support/MacPilot/deck.json`), 설치된 앱 목록 보기
+- 화면 미러링(화면 기록 권한을 준 경우): 맥 화면 보기와 그 위 클릭
+
+### PIN 페어링 (기본 꺼짐)
+메뉴바 앱의 **PIN 페어링** 스위치로 켭니다. 켜면 이렇게 동작합니다.
+- 6자리 PIN 이 만들어져 메뉴바에 보입니다. 쿠키가 없는 브라우저는 웹 화면 대신 PIN 입력 페이지를 받고, WebSocket 연결은 바로 끊깁니다.
+- PIN 이 맞으면 `mp_auth` 쿠키를 줍니다(`HttpOnly`, `SameSite=Lax`, 1년). 이후 같은 브라우저는 다시 묻지 않습니다. PIN 비교는 길이가 같으면 끝까지 비교하는 방식(상수 시간)입니다.
+- 쿠키 값은 PIN 에서 SHA-256 으로 만든 값이라 서버를 다시 켜도 페어링이 유지됩니다. **새 PIN** 을 누르면 모든 기기의 쿠키가 무효가 됩니다.
+- 스위치를 켜거나 새 PIN 을 만들면 지금 붙어 있는 연결을 모두 끊습니다.
+
+### 알려진 한계
+- **PIN 입력 횟수 제한이 없습니다.** 6자리라 경우의 수는 100만 개이고, 같은 네트워크에서 계속 시도하면 맞힐 수 있습니다.
+- PIN 은 `GET /pair?pin=…` 주소에 실려 가므로 브라우저 방문 기록에 남을 수 있습니다. PIN 과 페어링 여부는 맥의 앱 설정(UserDefaults)에 평문으로 저장됩니다.
+- PIN 을 아는 사람은 쿠키 값을 직접 계산할 수 있습니다. 평문 HTTP 라서 같은 Wi-Fi 에서 쿠키를 엿들으면 그 쿠키로 접속할 수 있습니다.
+- WebSocket 연결 때 `Origin` 헤더를 확인하지 않습니다. 페어링이 꺼져 있으면 맥이나 같은 네트워크 기기의 브라우저에서 열린 **다른 웹 페이지**도 `ws://<맥 주소>:8765/ws` 로 연결해 입력을 보낼 수 있습니다.
+- 미러 프레임은 지금 미러 탭을 연 모든 기기에 같이 갑니다.
+
+### 맥 쪽 권한과 기록
+- **손쉬운 사용** 권한: 입력 주입(CGEvent)에 필요합니다. 미러가 아닌 모든 조작이 이 권한으로 동작합니다.
+- **화면 기록** 권한: 미러링에만 필요합니다. 미러를 보는 기기가 없으면 캡처를 멈춥니다.
+- 진단 기록 `/tmp/macpilot-cmd.log` 는 헬퍼가 켜질 때 비워지고, 이동·스크롤·ping 을 뺀 명령의 종류·방향·버튼·키 코드만 적습니다. 입력한 글자, 매크로 내용, 열린 앱·URL 은 적지 않습니다.
+- `~/Library/Application Support/MacPilot/web/` 에 같은 이름의 파일이 있으면 번들 대신 그 파일을 웹 화면으로 내보냅니다(개발용). 이 폴더에 쓸 수 있는 프로그램은 폰에 보이는 화면을 바꿀 수 있습니다.
+
+### 권장 설정
+- 집처럼 믿을 수 있는 네트워크가 아니면 **PIN 페어링을 켭니다.** 강의장·카페 Wi-Fi 에서는 꼭 켭니다.
+- 밖에서 쓸 때는 포트 포워딩 대신 Tailscale 주소를 씁니다.
+- 안 쓸 때는 헬퍼를 멈춥니다. `deploy.sh` 로 상시 서버를 설치했다면 메뉴바 «종료» 뒤에 launchd 가 다시 켜므로 `launchctl bootout` 으로 멈춥니다([SERVER.md](SERVER.md)).
 
 ## Credits & Attribution
 
