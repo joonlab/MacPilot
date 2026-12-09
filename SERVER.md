@@ -31,6 +31,13 @@ launchctl kickstart -k gui/$UID/com.joonlab.macpilot.helper
 ./deploy.sh      # Release 빌드 → ~/Applications 갱신 → 재시작
 ```
 
+## 화면 미러링
+- 미러 탭은 **macOS 14 이상**에서만 됩니다. 13 에서는 나머지 기능만 동작합니다.
+- 처음 한 번 **화면 기록 권한**이 필요합니다. 시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 기록 → *MacPilot Helper* 켜기. 권한을 준 뒤에는 `launchctl kickstart -k gui/$UID/com.joonlab.macpilot.helper` 로 한 번 재시작합니다.
+- 보는 기기가 있을 때만 캡처하고, 모두 나가면 멈춥니다. 캡처 중에는 메뉴바에 macOS 화면 기록 표시가 뜹니다.
+- 화질은 브라우저가 잰 왕복 지연에 따라 자동으로 정해집니다(README 의 «화면 미러링» 참고).
+- `deploy.sh` 가 다시 서명하면서 인증서가 바뀌면 화면 기록 권한도 다시 줘야 할 수 있습니다.
+
 ## 주의
 - **Mac 이 깨어 있고 같은 Wi-Fi** 에 있어야 폰에서 접속됨 (잠자면 서버도 잠듦).
 - 첫 실행 후 **손쉬운 사용 권한 1회 부여** 필요 (고정 서명이라 이후 유지). 메뉴바 아이콘 → "권한 요청".

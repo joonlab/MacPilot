@@ -56,6 +56,7 @@ Open the URL on **any phone or tablet** and you get a full **trackpad + keyboard
   - **Multi-step macros** (key → delay → text → launch, in sequence)
   - Per-button **icons & colors**, **drag-to-reorder**, move between folders
   - → covers much of what a hardware **Stream Deck** does — on a device you already own, for free
+- 🖥️ **Screen mirroring** — see the Mac screen on the phone and tap it to click (macOS 14+, see [화면 미러링](#화면-미러링))
 - 🔊 **System controls** — **volume** up / down / mute and **screen brightness**, right from the deck (with the native macOS HUD)
 - 🔁 **Deck synced across devices** — the Mac stores it, so iPhone & iPad share the same deck
 - 🎨 **Polished UI** — LG-inspired theme, **light / dark / system** toggle, adjustable sensitivity
@@ -78,6 +79,7 @@ The web client is **served by the Mac itself** and is plain HTML/CSS/JS with **z
 ## Requirements
 
 - **macOS 13+** (built & tested on macOS 26, Apple Silicon)
+  - 화면 미러링만 **macOS 14 이상**에서 됩니다. 미러 코드(`ScreenStreamer`)가 `@available(macOS 14.0, *)` 로 묶여 있어서, macOS 13 에서는 나머지 기능만 동작하고 미러 탭에 "macOS 14 이상 필요" 가 뜹니다. 빌드 대상(`project.yml` 의 `deploymentTarget`)은 13.0 입니다.
 - **Xcode 16+** and **XcodeGen** (`brew install xcodegen`) — to build, once, on the Mac
 - A phone/tablet on the **same Wi-Fi** as the Mac
 
@@ -126,6 +128,48 @@ internet. It's the recommended way to use MacPilot while traveling.
 | Three-finger ↑ / ↓ | Mission Control / App Exposé |
 | **Left / Right click buttons** (below the pad) | Click — or **press-and-hold + drag on the pad** for a real drag-select / move |
 
+## 화면 미러링
+
+웹 화면 아래쪽 **미러** 탭을 열면 맥 화면이 폰에 보이고, 그 화면을 직접 눌러 조작할 수 있습니다.
+
+| 폰에서 | 맥에서 |
+|---|---|
+| 탭 | 그 위치 왼쪽 클릭 |
+| 길게 누르기(0.5초) | 그 위치 오른쪽 클릭 |
+| 한 손가락 끌기 | 그 위치에서 드래그 |
+| 두 손가락 끌기 | 그 위치에서 스크롤 |
+| 모니터 이름 버튼(모니터가 2대 이상일 때) | 보여 줄 모니터 바꾸기 |
+| ⛶ 버튼 | 미러 화면을 전체 화면으로 |
+
+동작 방식
+- 맥은 ScreenCaptureKit 으로 화면을 받아 JPEG 로 압축해 같은 WebSocket 으로 보냅니다(바이너리 프레임, 8바이트 머리말 + JPEG). 소리는 보내지 않습니다.
+- 보는 기기가 하나도 없으면 캡처를 멈춥니다. 앞 프레임을 아직 다 못 보낸 기기에는 새 프레임을 건너뜁니다.
+- 처음 켤 때 **화면 기록 권한**이 필요합니다. 시스템 설정 → 개인정보 보호 및 보안 → 화면 및 시스템 오디오 기록에서 *MacPilot Helper* 를 켭니다. 권한이 없으면 미러 탭에 "화면 기록 권한 필요" 가 뜹니다.
+
+자동 화질
+- 브라우저가 2초마다 `{"t":"ping","id":N}` 을 보내고 맥이 `{"t":"pong","id":N}` 으로 바로 답합니다. 보낸 때부터 받은 때까지가 왕복 지연(RTT)이고, 최근 5개의 중앙값을 씁니다. 미러 프레임과 같은 연결을 쓰므로 미러링 중의 실제 지연이 반영됩니다.
+- 중앙값에 따라 아래 단계 중 하나를 고르고, 단계가 바뀌면 맥에 새 설정을 보냅니다. 상태 줄에 `왕복 12ms · 1100px 12fps` 처럼 지금 값이 보입니다.
+
+| 왕복 지연 | 긴 변 | fps | JPEG 품질 |
+|---|---|---|---|
+| 12ms 이하 | 1400px | 15 | 0.62 |
+| 30ms 이하 | 1100px | 12 | 0.55 |
+| 60ms 이하 | 900px | 10 | 0.50 |
+| 그 이상 | 720px | 8 | 0.45 |
+
+- 측정 전에는 1100px 단계로 시작합니다. 느려지면 바로 내리고, 빨라질 때는 윗 단계 한도의 75% 이하일 때 한 단계씩만 올립니다. 화질을 올리면 프레임이 커져 지연이 다시 느는데, 이때 단계가 계속 오르내리지 않게 하려는 것입니다.
+- 브라우저 `localStorage` 의 `macpilot.settings.v1` 에서 `mirrorQuality` 를 `"high"`(2560px·24fps) 나 `"max"`(3840px·30fps) 로 바꾸면 지연과 상관없이 그 값을 씁니다. 화면에 이 설정을 바꾸는 메뉴는 아직 없습니다.
+- 한 맥의 캡처 설정은 하나라서, 여러 기기가 동시에 미러를 보면 마지막으로 설정을 보낸 기기의 값을 모두가 받습니다.
+
+## 검사 실행
+
+```bash
+node --test tests/web/mirror-tier.test.js   # 자동 화질 단계 고르기 (Node 18+)
+tests/swift/run.sh                          # ping/pong 해석 (swiftc)
+```
+
+둘 다 앱을 띄우지 않고, 포트를 열지 않고, 권한도 쓰지 않습니다.
+
 ## Architecture
 
 ```
@@ -133,11 +177,14 @@ MacHelper/Sources/        Swift menu-bar helper
   HelperServer.swift        NWListener: HTTP + WebSocket, deck sync, app list
   HTTPWebSocketConnection   hand-rolled HTTP + WS framing (no dependencies)
   EventInjector.swift       CGEvent mouse/keyboard/scroll + text + macros
+  ScreenStreamer.swift      화면 미러링(ScreenCaptureKit → JPEG → WS, macOS 14+)
+  Pairing.swift             선택형 PIN 페어링(쿠키)
   AppList / DeckStore       installed-app scan, deck persistence
 MacHelper/Web/            Web client (served to the phone)
   index.html / style.css / app.js   vanilla, no framework
 project.yml               XcodeGen project definition
 deploy.sh                 build → ~/Applications → launchd restart
+tests/                    node·swiftc 검사(앱 실행 없이)
 ```
 
 ## Windows support (experimental)
@@ -172,6 +219,7 @@ dotnet run --project .\WindowsHelper\src\MacPilot.Windows
 | Volume up / down / mute | ✅ | ✅ |
 | Screen brightness | ✅ | ⚠️ laptop panel only (WMI, best-effort) |
 | 3-finger gestures / pinch-zoom | ✅ | ⚠️ best-effort key mappings (Win+Tab / Ctrl+Win+←→ / Ctrl±) |
+| Screen mirroring (tap to click) | ✅ (macOS 14+) | ❌ |
 | Always-on server | launchd | tray app (+ optional Startup shortcut, see scripts/) |
 | Optional PIN pairing | ✅ (menu toggle, off by default) | ✅ `--pin` (off by default; no client change) |
 | Inject into elevated/secure windows | n/a | ❌ blocked by Windows UIPI |
