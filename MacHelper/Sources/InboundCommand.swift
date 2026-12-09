@@ -30,6 +30,17 @@ struct InboundCommand: Decodable {
     let fps: Int?         // mirror config: 목표 프레임레이트
     let q: Double?        // mirror config: JPEG 품질 0..1
     let display: Int?     // mirror: 대상 디스플레이 ID (없으면 커서 있는 화면)
+    // 왕복 지연 측정
+    let id: Int?          // "ping" 액션: 브라우저가 붙인 일련번호. 서버는 그대로 "pong" 으로 돌려준다.
+}
+
+extension InboundCommand {
+    /// `{"t":"ping","id":N}` 에 대한 응답. 브라우저가 보낸 시각과 받은 시각의 차이로 RTT 를 잰다.
+    /// id 가 없으면 nil(응답하지 않음).
+    static func pongJSON(for command: InboundCommand) -> String? {
+        guard command.t == "ping", let id = command.id else { return nil }
+        return "{\"t\":\"pong\",\"id\":\(id)}"
+    }
 }
 
 /// 매크로 한 단계. type 에 따라 사용하는 필드가 다르다.
