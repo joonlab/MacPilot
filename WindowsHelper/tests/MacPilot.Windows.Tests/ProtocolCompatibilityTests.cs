@@ -61,4 +61,20 @@ public class ProtocolCompatibilityTests
         using var doc = JsonDocument.Parse(reply);
         Assert.Equal(JsonValueKind.Array, doc.RootElement.GetProperty("list").ValueKind);
     }
+
+    // Not built or run on macOS (no .NET SDK there). Mirrors tests/swift/main.swift.
+    [Fact]
+    public void PongReply_echoes_ping_id()
+    {
+        var cmd = InboundCommand.TryParse("""{"t":"ping","id":42}""");
+        Assert.NotNull(cmd);
+        Assert.Equal(42, cmd!.Id);
+        Assert.Equal("""{"t":"pong","id":42}""", Protocol.PongReply(cmd.Id));
+    }
+
+    [Fact]
+    public void PongReply_null_without_id()
+    {
+        Assert.Null(Protocol.PongReply(null));
+    }
 }

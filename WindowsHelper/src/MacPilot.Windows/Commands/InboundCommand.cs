@@ -24,6 +24,7 @@ public sealed class InboundCommand
     [JsonPropertyName("text")] public string? Text { get; set; }      // text (Korean/emoji)
     [JsonPropertyName("steps")] public MacroStep[]? Steps { get; set; } // macro
     [JsonPropertyName("deckJson")] public string? DeckJson { get; set; } // saveDeck
+    [JsonPropertyName("id")] public int? Id { get; set; }             // ping (round-trip time)
 
     private static readonly JsonSerializerOptions Options = new()
     {

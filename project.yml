@@ -3,7 +3,7 @@ name: MacPilot
 options:
   bundleIdPrefix: com.joonlab.macpilot
   deploymentTarget:
-    macOS: "13.0"
+    macOS: "13.0"   # 화면 미러링(ScreenStreamer)만 macOS 14+ — 코드에서 @available 로 나눔
   createIntermediateGroups: true
 
 settings:

@@ -2,27 +2,61 @@ import CryptoKit
 import Foundation
 
 /// 선택적 PIN 페어링. **기본 비활성**(이전과 동일하게 같은 Wi-Fi면 누구나 접속).
-/// 활성화하면 폰이 PIN 을 1회 입력 → 서버가 쿠키(`mp_auth`)를 발급한다. 같은 오리진이라
+/// 활성화하면 폰이 PIN 을 1회 입력(`POST /pair` 본문) → 서버가 쿠키(`mp_auth`)를 발급한다. 같은 오리진이라
 /// 브라우저가 `/ws` 핸드셰이크에도 쿠키를 자동 첨부 → **웹 클라이언트는 무변경**.
-/// 토큰은 PIN 에서 파생(stateless)되어 서버 재시작에도 페어링이 유지된다.
+/// 쿠키 값은 맥에만 있는 비밀 키와 PIN 으로 만든 HMAC 이다. 서버를 다시 켜도 같은 값이라 페어링이 유지되고,
+/// 비밀 키를 모르는 사람은 100만 개 PIN 마다 쿠키 값을 미리 계산해 대입할 수 없다(PIN 횟수 제한을 우회 못 함).
 final class Pairing {
     static let cookieName = "mp_auth"
 
     private let lock = NSLock()
+    /// `attempt` 의 확인→비교→기록을 한 덩어리로 묶는다. 연결마다 다른 스레드에서 돌므로, 묶지 않으면
+    /// 동시에 보낸 요청들이 모두 `check` 를 통과한 뒤에야 오답이 기록되어 횟수 제한을 넘길 수 있다.
+    private let attemptLock = NSLock()
     private var _enabled: Bool
     private var _pin: String
     private var _token: String
+    private let secret: SymmetricKey
+    private let defaults: UserDefaults?
+    /// PIN 입력 횟수 제한(주소별 잠금 + 전체 상한). 새 PIN 을 만들면 초기화된다.
+    let throttle: PinThrottle
 
-    init() {
+    /// PIN 시도 결과
+    enum Attempt: Equatable {
+        case ok
+        case wrong(remaining: Int)
+        case locked(retryAfter: Int, global: Bool)
+    }
+
+    init(throttle: PinThrottle = PinThrottle()) {
         let d = UserDefaults.standard
+        defaults = d
+        self.throttle = throttle
         _enabled = d.bool(forKey: "pairingEnabled")
+        if let b64 = d.string(forKey: "pairingSecret"), let raw = Data(base64Encoded: b64), raw.count == 32 {
+            secret = SymmetricKey(data: raw)
+        } else {
+            let key = SymmetricKey(size: .bits256)
+            secret = key
+            d.set(key.withUnsafeBytes { Data($0) }.base64EncodedString(), forKey: "pairingSecret")
+        }
         if let saved = d.string(forKey: "pairingPin"), saved.count == 6 {
             _pin = saved
         } else {
             _pin = Pairing.generatePin()
             d.set(_pin, forKey: "pairingPin")
         }
-        _token = Pairing.token(for: _pin)
+        _token = Pairing.token(for: _pin, secret: secret)
+    }
+
+    /// 검사용: 설정 파일(UserDefaults)을 읽거나 쓰지 않는다.
+    init(pin: String, enabled: Bool, throttle: PinThrottle = PinThrottle()) {
+        defaults = nil
+        self.throttle = throttle
+        _enabled = enabled
+        _pin = pin
+        secret = SymmetricKey(size: .bits256)
+        _token = Pairing.token(for: pin, secret: secret)
     }
 
     var enabled: Bool { lock.lock(); defer { lock.unlock() }; return _enabled }
@@ -30,13 +64,14 @@ final class Pairing {
 
     func setEnabled(_ on: Bool) {
         lock.lock(); _enabled = on; lock.unlock()
-        UserDefaults.standard.set(on, forKey: "pairingEnabled")
+        defaults?.set(on, forKey: "pairingEnabled")
     }
 
     func regeneratePin() {
         let p = Pairing.generatePin()
-        lock.lock(); _pin = p; _token = Pairing.token(for: p); lock.unlock()
-        UserDefaults.standard.set(p, forKey: "pairingPin")
+        lock.lock(); _pin = p; _token = Pairing.token(for: p, secret: secret); lock.unlock()
+        defaults?.set(p, forKey: "pairingPin")
+        throttle.reset()   // 새 PIN 이면 이전 오답 기록은 의미가 없다(전체 잠금도 풀린다)
     }
 
     /// 6자리 PIN (암호학적 RNG)
@@ -44,9 +79,9 @@ final class Pairing {
         String(format: "%06d", Int.random(in: 0 ..< 1_000_000))
     }
 
-    private static func token(for pin: String) -> String {
-        let digest = SHA256.hash(data: Data(("macpilot-pair-v1:" + pin).utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+    private static func token(for pin: String, secret: SymmetricKey) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(("macpilot-pair-v2:" + pin).utf8), using: secret)
+        return mac.map { String(format: "%02x", $0) }.joined()
     }
 
     /// 성공한 PIN 입력 후 쿠키에 넣을 토큰
@@ -55,6 +90,22 @@ final class Pairing {
     func verifyPin(_ candidate: String?) -> Bool {
         lock.lock(); let pin = _pin; lock.unlock()
         return Pairing.constantTimeEqual(candidate, pin)
+    }
+
+    /// 횟수 제한을 거쳐 PIN 을 확인한다. 잠겨 있으면 PIN 을 비교하지 않는다.
+    func attempt(pin candidate: String?, client: String) -> Attempt {
+        attemptLock.lock(); defer { attemptLock.unlock() }
+        if case let .locked(after, global) = throttle.check(client: client) {
+            return .locked(retryAfter: after, global: global)
+        }
+        if verifyPin(candidate) {
+            throttle.recordSuccess(client: client)
+            return .ok
+        }
+        if case let .locked(after, global) = throttle.recordFailure(client: client) {
+            return .locked(retryAfter: after, global: global)
+        }
+        return .wrong(remaining: throttle.remainingTries(client: client))
     }
 
     /// 요청 인가 여부. **비활성이면 항상 true(개방)** → 하위 호환.
@@ -84,9 +135,27 @@ final class Pairing {
         return diff == 0
     }
 
+    /// PIN 페이지에 보여줄 안내 문구
+    static func message(for attempt: Attempt) -> String? {
+        switch attempt {
+        case .ok: return nil
+        case let .wrong(remaining):
+            return remaining > 0
+                ? "PIN이 올바르지 않습니다. 잠기기 전까지 \(remaining)번 더 시도할 수 있습니다."
+                : "PIN이 올바르지 않습니다."
+        case let .locked(after, global):
+            let wait = after >= 120 ? "\((after + 59) / 60)분" : "\(after)초"
+            return global
+                ? "틀린 시도가 너무 많아 모든 기기의 PIN 입력을 잠시 막았습니다. \(wait) 뒤에 다시 시도하거나, Mac 메뉴바에서 새 PIN 을 만드세요."
+                : "틀린 시도가 너무 많습니다. \(wait) 뒤에 다시 시도하세요."
+        }
+    }
+
     /// 미인증 접속 시 보여줄 자체완결 PIN 입력 페이지(인라인 CSS, 재사용 웹 클라이언트 비의존).
-    static func pairPageHTML(error: Bool) -> String {
-        let err = error ? "PIN이 올바르지 않습니다. 다시 시도하세요." : ""
+    static func pairPageHTML(message: String?) -> String {
+        let err = (message ?? "")
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
         return """
         <!DOCTYPE html>
         <html lang="ko">
@@ -112,7 +181,7 @@ final class Pairing {
         </style>
         </head>
         <body>
-          <form class="card" action="/pair" method="get" autocomplete="off">
+          <form class="card" action="/pair" method="post" autocomplete="off">
             <h1>MacPilot 연결</h1>
             <p>Mac 메뉴바에 표시된 PIN을 입력하세요.</p>
             <input name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autofocus

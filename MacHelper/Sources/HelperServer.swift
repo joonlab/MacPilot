@@ -163,6 +163,10 @@ final class HelperServer: ObservableObject {
     /// WebSocket 으로 들어온 명령 처리. move/scroll(고빈도)은 메인 UI 갱신을 건너뛰고 주입만 한다.
     private func handleCommand(_ command: InboundCommand, client: HTTPWebSocketConnection?) {
         switch command.t {
+        case "ping":
+            // 왕복 지연 측정(미러 자동 화질용). 주입·로그 없이 바로 응답한다.
+            if let pong = InboundCommand.pongJSON(for: command) { client?.sendText(pong) }
+            return
         case "getDeck":
             let json = DeckStore.loadString() ?? "null"
             client?.sendText("{\"t\":\"deck\",\"json\":\(json)}")
@@ -182,7 +186,13 @@ final class HelperServer: ObservableObject {
             return
         case "mirror":
             // 맥 화면 실시간 미러링 (뷰어 등록/해제/적응 파라미터/디스플레이 선택)
-            guard #available(macOS 14.0, *), let client else { return }
+            guard let client else { return }
+            guard #available(macOS 14.0, *) else {
+                if command.action == "start" {
+                    client.sendText(#"{"t":"mirror","code":"unsupported","error":"화면 미러링은 macOS 14 이상에서만 됩니다."}"#)
+                }
+                return
+            }
             switch command.action {
             case "start":
                 if let d = command.display { ScreenStreamer.shared.selectDisplay(CGDirectDisplayID(d), requester: client) }

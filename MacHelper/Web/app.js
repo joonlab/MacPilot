@@ -9,25 +9,27 @@
   function connect() {
     ws = new WebSocket(`ws://${location.host}/ws`);
     ws.binaryType = "arraybuffer";   // 미러 영상 프레임(바이너리) 수신용
-    ws.onopen = () => { setStatus(true); send({ t: "hello", name: "Safari" }); send({ t: "getDeck" }); };
-    ws.onclose = () => { setStatus(false); scheduleReconnect(); };
+    ws.onopen = () => { setStatus(true); send({ t: "hello", name: "Safari" }); send({ t: "getDeck" }); startPing(); if (mirror.active) startMirror(); };
+    ws.onclose = () => { setStatus(false); stopPing(); scheduleReconnect(); };
     ws.onerror = () => { try { ws.close(); } catch (e) {} };
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) { onMirrorFrame(ev.data); return; }   // 미러 프레임
       try {
         const m = JSON.parse(ev.data);
-        if (m.t === "deck") {
+        if (m.t === "pong") {
+          onPong(m.id);
+        } else if (m.t === "deck") {
           if (m.json && m.json.folders) { deck = m.json; saveLocal(); renderDeck(); }
           else { pushDeckToServer(); }   // 서버에 덱 없음 → 현재 덱으로 시드
         } else if (m.t === "apps") {
           installedApps = m.list || [];
           if (appsPickerRefresh) appsPickerRefresh();
         } else if (m.t === "mirrorInfo") {
-          mirror.dispW = m.dispW; mirror.dispH = m.dispH; setMirrorStatus("미러링 중");
+          mirror.dispW = m.dispW; mirror.dispH = m.dispH; setMirrorStatus(mirrorStatusText());
         } else if (m.t === "mirrorDisplays") {
           renderMonitorTabs(m.displays || []);
         } else if (m.t === "mirror" && m.error) {
-          setMirrorStatus("화면 기록 권한 필요"); toast(m.error);
+          setMirrorStatus(m.code === "unsupported" ? "macOS 14 이상 필요" : "화면 기록 권한 필요"); toast(m.error);
         }
       } catch (e) {}
     };
@@ -56,7 +58,37 @@
   function saveSettings() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) {} }
   function clampNum(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
   function buzz() { try { if (navigator.vibrate) navigator.vibrate(8); } catch (e) {} }
-  let latencyMs = null;   // 네트워크 RTT ping 미도입 → 미러 화질은 기본 티어 사용
+  // ───────── 왕복 지연(RTT) 측정 ─────────
+  // 2초마다 {t:"ping",id} 를 보내고 서버의 {t:"pong",id} 가 올 때까지 걸린 시간을 잰다.
+  // 같은 WebSocket 으로 미러 프레임도 오므로, 이 값은 미러링 중의 실제 체감 지연에 가깝다.
+  // latencyMs 는 최근 RTT_WINDOW 개의 중앙값. 측정 전에는 null(미러는 기본 단계 사용).
+  const PING_INTERVAL_MS = 2000, PING_TIMEOUT_MS = 10000;
+  let latencyMs = null, rttSamples = [], pingSeq = 0, pingTimer = null;
+  const pingSent = new Map();
+  function startPing() {
+    stopPing();
+    sendPing();
+    pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
+  }
+  function stopPing() {
+    clearInterval(pingTimer); pingTimer = null;
+    pingSent.clear(); rttSamples = []; latencyMs = null;
+  }
+  function sendPing() {
+    const t = performance.now();
+    for (const [id, sent] of pingSent) if (t - sent > PING_TIMEOUT_MS) pingSent.delete(id);   // 응답 없는 ping 정리
+    pingSeq = (pingSeq + 1) % 1000000;
+    pingSent.set(pingSeq, t);
+    send({ t: "ping", id: pingSeq });
+  }
+  function onPong(id) {
+    const sent = pingSent.get(id);
+    if (sent === undefined) return;
+    pingSent.delete(id);
+    rttSamples = pushRtt(rttSamples, performance.now() - sent);
+    latencyMs = rttMedian(rttSamples);
+    onLatencyChanged();
+  }
   // 가벼운 토스트 알림(미러 권한/상태 등)
   let toastTimer;
   function toast(msg) {
@@ -977,6 +1009,9 @@
     mirror.decoding = false;
   }
 
+  // 아래 <mirror-tier> 구간은 DOM·WebSocket 을 쓰지 않는 순수 함수만 둔다.
+  // tests/web/mirror-tier.test.js 가 이 구간만 떼어 node 로 검사한다(표시 줄을 지우지 말 것).
+  // <mirror-tier>
   const MIRROR_TIERS = [
     { maxRtt: 12, w: 1400, fps: 15, q: 0.62 },
     { maxRtt: 30, w: 1100, fps: 12, q: 0.55 },
@@ -984,16 +1019,64 @@
     { maxRtt: Infinity, w: 720, fps: 8, q: 0.45 },
   ];
   const MIRROR_QUALITY = { high: { w: 2560, fps: 24, q: 0.75 }, max: { w: 3840, fps: 30, q: 0.90 } };
-  function mirrorConfig() {
-    if (MIRROR_QUALITY[settings.mirrorQuality]) return MIRROR_QUALITY[settings.mirrorQuality];
-    const rtt = latencyMs || 20;
-    return MIRROR_TIERS.find((t) => rtt <= t.maxRtt) || MIRROR_TIERS[MIRROR_TIERS.length - 1];
+  const MIRROR_DEFAULT_TIER = 1;   // RTT 측정 전: 1100px / 12fps
+  const RTT_WINDOW = 5;            // 중앙값을 낼 최근 표본 수
+  const TIER_UP_MARGIN = 0.75;     // 올라갈 때는 윗 단계 한도의 75% 이하여야 한다
+
+  function pushRtt(samples, ms) {
+    if (!(ms >= 0) || !isFinite(ms)) return samples;
+    const next = samples.concat([ms]);
+    return next.length > RTT_WINDOW ? next.slice(next.length - RTT_WINDOW) : next;
+  }
+  function rttMedian(samples) {
+    if (!samples.length) return null;
+    const s = samples.slice().sort((a, b) => a - b), mid = s.length >> 1;
+    return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+  }
+  // 자동 화질 단계 고르기. current 는 지금 쓰는 단계 번호(없으면 null).
+  // - RTT 를 모르면 지금 단계를 유지(처음이면 기본 단계).
+  // - 지연이 늘면 맞는 단계로 바로 내린다.
+  // - 지연이 줄면 한 번에 한 단계만, 윗 단계 한도의 TIER_UP_MARGIN 배 이하일 때만 올린다.
+  //   큰 프레임이 RTT 를 다시 키워 단계가 오르내리기를 반복하는 것을 막는다.
+  function pickTierIndex(rtt, current) {
+    if (rtt === null || rtt === undefined || !isFinite(rtt)) return current === null || current === undefined ? MIRROR_DEFAULT_TIER : current;
+    let target = MIRROR_TIERS.findIndex((t) => rtt <= t.maxRtt);
+    if (target < 0) target = MIRROR_TIERS.length - 1;
+    if (current === null || current === undefined || target >= current) return target;
+    const up = current - 1;
+    return rtt <= MIRROR_TIERS[up].maxRtt * TIER_UP_MARGIN ? up : current;
+  }
+  // 화질 설정("auto"·"high"·"max")과 자동 단계 번호로 서버에 보낼 {w,fps,q} 를 고른다.
+  function mirrorConfigFor(quality, tierIndex) {
+    if (MIRROR_QUALITY[quality]) return MIRROR_QUALITY[quality];
+    const i = tierIndex === null || tierIndex === undefined ? MIRROR_DEFAULT_TIER : tierIndex;
+    return MIRROR_TIERS[Math.max(0, Math.min(MIRROR_TIERS.length - 1, i))];
+  }
+  // </mirror-tier>
+
+  let mirrorTier = null;   // 자동 화질에서 지금 쓰는 단계 번호
+  function sendMirrorConfig() {
+    const cfg = mirrorConfigFor(settings.mirrorQuality, mirrorTier);
+    send({ t: "mirror", action: "config", w: cfg.w, fps: cfg.fps, q: cfg.q });
+  }
+  function mirrorStatusText() {
+    const cfg = mirrorConfigFor(settings.mirrorQuality, mirrorTier);
+    return latencyMs === null ? "미러링 중" : `미러링 중 · 왕복 ${Math.round(latencyMs)}ms · ${cfg.w}px ${cfg.fps}fps`;
+  }
+  // RTT 가 새로 나올 때마다 호출. 자동 화질이고 미러링 중이면 단계가 바뀔 때만 config 를 다시 보낸다.
+  function onLatencyChanged() {
+    if (!mirror.active) return;
+    if (!MIRROR_QUALITY[settings.mirrorQuality]) {
+      const next = pickTierIndex(latencyMs, mirrorTier);
+      if (next !== mirrorTier) { mirrorTier = next; sendMirrorConfig(); }
+    }
+    if (mirror.dispW) setMirrorStatus(mirrorStatusText());
   }
 
   function startMirror() {
     mirror.active = true;
-    const cfg = mirrorConfig();
-    send({ t: "mirror", action: "config", w: cfg.w, fps: cfg.fps, q: cfg.q });
+    mirrorTier = pickTierIndex(latencyMs, null);
+    sendMirrorConfig();
     send({ t: "mirror", action: "start", display: mirror.display });
     send({ t: "mirror", action: "displays" });   // 모니터 목록 요청
     setMirrorStatus("연결 중…");

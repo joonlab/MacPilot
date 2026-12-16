@@ -62,6 +62,7 @@ final class HTTPWebSocketConnection {
     private var didUpgrade = false
     private var closing = false
     private var idleWork: DispatchWorkItem?   // 유효 요청 없이 매달린 연결 정리용
+    private var pendingPairBody: Int?         // `POST /pair` 본문을 기다리는 중이면 그 길이
 
     var onCommand: ((InboundCommand) -> Void)?
     var onUpgrade: (() -> Void)?
@@ -117,6 +118,12 @@ final class HTTPWebSocketConnection {
     private func process() {
         if didUpgrade {
             parseFrames()
+        } else if let need = pendingPairBody {
+            guard buffer.count >= need else { return }   // 본문이 다 올 때까지 기다린다
+            let body = Data(buffer[0..<need])
+            buffer.removeFirst(need)
+            pendingPairBody = nil
+            handlePairBody(body)
         } else if let headerEnd = indexOfCRLFCRLF(buffer) {
             let headerBytes = Array(buffer[0..<headerEnd])
             buffer.removeFirst(headerEnd + 4)
@@ -135,6 +142,7 @@ final class HTTPWebSocketConnection {
         guard let requestLine = lines.first else { closeNow(); return }
         let parts = requestLine.split(separator: " ")
         guard parts.count >= 2 else { closeNow(); return }
+        let method = String(parts[0]).uppercased()
         let path = String(parts[1])
 
         var headers: [String: String] = [:]
@@ -147,49 +155,89 @@ final class HTTPWebSocketConnection {
 
         let isUpgrade = headers["upgrade"]?.lowercased().contains("websocket") == true
 
+        let clean = path.split(separator: "?").first.map(String.init) ?? path
+
+        // 다른 웹 페이지가 브라우저를 시켜 WebSocket 으로 붙는 것을 막는다(페어링과 무관하게 항상).
+        // 브라우저는 Origin 을 늘 보내고, 이 헬퍼가 내려준 페이지라면 Origin 의 호스트가 Host 와 같다.
+        if isUpgrade, !OriginCheck.allowsWebSocket(host: headers["host"], origin: headers["origin"]) {
+            idleWork?.cancel()
+            sendSimple(status: "403 Forbidden", body: "Origin not allowed")
+            return
+        }
+
         // 페어링 게이트(활성 시): 미인증이면 PIN 페이지, WS 는 거절. 비활성이면 그대로 통과.
         if let pairing, pairing.enabled {
-            let clean = path.split(separator: "?").first.map(String.init) ?? path
             if clean == "/pair" {
-                handlePair(path: path); return
+                if method == "POST" { beginPairPost(headers: headers) } else { servePairPage(message: nil) }
+                return
             }
             let token = Pairing.readCookie(headers["cookie"], name: Pairing.cookieName)
             if !pairing.isAuthorized(cookieToken: token) {
-                if isUpgrade { closeNow() } else { servePairPage(error: false) }
+                if isUpgrade { closeNow() } else { servePairPage(message: nil) }
                 return
             }
         }
 
         if isUpgrade, let key = headers["sec-websocket-key"] {
             performHandshake(key: key)
+        } else if clean == "/pair" {
+            sendRaw("HTTP/1.1 303 See Other\r\nLocation: /\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")   // 페어링이 꺼져 있으면 바로 본 화면으로
         } else {
             serveStatic(path: path)
         }
     }
 
-    /// `GET /pair?pin=######` 처리: 맞으면 쿠키 발급 후 "/" 로 리다이렉트, 틀리면 에러 페이지.
-    private func handlePair(path: String) {
-        var pin: String?
-        if let query = path.split(separator: "?").dropFirst().first {
-            for field in query.split(separator: "&") {
-                let kv = field.split(separator: "=", maxSplits: 1)
-                if kv.count == 2, kv[0] == "pin" {
-                    pin = String(kv[1]).removingPercentEncoding ?? String(kv[1])
-                }
-            }
+    /// `POST /pair` 의 머리만 읽은 상태. 본문 길이를 확인하고 본문이 다 오면 `handlePairBody` 로 넘긴다.
+    /// PIN 은 본문(`pin=######`)으로만 받는다. 주소(쿼리)에 실리면 브라우저 방문 기록·프록시 로그에 남기 때문이다.
+    private func beginPairPost(headers: [String: String]) {
+        guard let length = headers["content-length"].flatMap({ Int($0) }), length >= 0 else {
+            sendSimple(status: "411 Length Required", body: "Length Required"); return
         }
-        if let pairing, pairing.verifyPin(pin) {
+        guard length <= PairForm.maxBodyBytes else {
+            sendSimple(status: "413 Payload Too Large", body: "Payload Too Large"); return
+        }
+        pendingPairBody = length
+        process()   // 본문이 머리와 같은 패킷에 이미 와 있을 수 있다
+    }
+
+    /// 본문의 PIN 을 확인한다. 맞으면 쿠키 발급 후 "/" 로 보내고, 틀리면 안내 페이지.
+    /// 같은 주소에서 계속 틀리면 잠근다(`PinThrottle`).
+    private func handlePairBody(_ body: Data) {
+        guard let pairing else { servePairPage(message: nil); return }
+        let pin = PairForm.pin(fromBody: body)
+        respondToPairAttempt(pairing.attempt(pin: pin, client: clientAddress), pairing: pairing)
+    }
+
+    private func respondToPairAttempt(_ result: Pairing.Attempt, pairing: Pairing) {
+        switch result {
+        case .ok:
             let cookie = "\(Pairing.cookieName)=\(pairing.currentToken()); Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"
-            let head = "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: \(cookie)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let head = "HTTP/1.1 303 See Other\r\nLocation: /\r\nSet-Cookie: \(cookie)\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             sendRaw(head)
-        } else {
-            servePairPage(error: true)
+        case .wrong:
+            servePairPage(message: Pairing.message(for: result), status: "403 Forbidden")
+        case let .locked(after, _):
+            servePairPage(message: Pairing.message(for: result), status: "429 Too Many Requests",
+                          extraHeaders: "Retry-After: \(after)\r\n")
         }
     }
 
-    private func servePairPage(error: Bool) {
-        let body = Data(Pairing.pairPageHTML(error: error).utf8)
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    /// 상대 주소(포트 제외). 주소별 잠금의 열쇠로 쓴다.
+    private var clientAddress: String {
+        if case let .hostPort(host, _) = connection.endpoint {
+            switch host {
+            case let .ipv4(a): return "\(a)"
+            case let .ipv6(a): return "\(a)"
+            case let .name(n, _): return n
+            @unknown default: return "\(host)"
+            }
+        }
+        return "unknown"
+    }
+
+    private func servePairPage(message: String?, status: String = "200 OK", extraHeaders: String = "") {
+        let body = Data(Pairing.pairPageHTML(message: message).utf8)
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\n\(extraHeaders)Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         var response = Data(head.utf8)
         response.append(body)
         idleWork?.cancel()
