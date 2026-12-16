@@ -157,6 +157,14 @@ final class HTTPWebSocketConnection {
 
         let clean = path.split(separator: "?").first.map(String.init) ?? path
 
+        // 다른 웹 페이지가 브라우저를 시켜 WebSocket 으로 붙는 것을 막는다(페어링과 무관하게 항상).
+        // 브라우저는 Origin 을 늘 보내고, 이 헬퍼가 내려준 페이지라면 Origin 의 호스트가 Host 와 같다.
+        if isUpgrade, !OriginCheck.allowsWebSocket(host: headers["host"], origin: headers["origin"]) {
+            idleWork?.cancel()
+            sendSimple(status: "403 Forbidden", body: "Origin not allowed")
+            return
+        }
+
         // 페어링 게이트(활성 시): 미인증이면 PIN 페이지, WS 는 거절. 비활성이면 그대로 통과.
         if let pairing, pairing.enabled {
             if clean == "/pair" {

@@ -19,3 +19,9 @@ swiftc -o "$OUT/pair_test" \
   "$SRC/PairForm.swift" \
   "$ROOT/tests/swift/pair/main.swift"
 "$OUT/pair_test"
+
+echo "# WebSocket Origin"
+swiftc -o "$OUT/origin_test" \
+  "$SRC/OriginCheck.swift" \
+  "$ROOT/tests/swift/origin/main.swift"
+"$OUT/origin_test"
