@@ -164,11 +164,13 @@ internet. It's the recommended way to use MacPilot while traveling.
 ## 검사 실행
 
 ```bash
-node --test tests/web/mirror-tier.test.js   # 자동 화질 단계 고르기 (Node 18+)
-tests/swift/run.sh                          # ping/pong 해석 (swiftc)
+node --test tests/web/mirror-tier.test.js      # 자동 화질 단계 고르기 (Node 18+)
+tests/swift/run.sh                             # ping/pong, PIN 횟수 제한, POST 본문, Origin 검사 (swiftc)
+node --test tests/web/pairing-server.test.js   # PIN 페어링·잠금·Origin 을 실제 서버 코드로 (Node 18+, xcrun swiftc)
 ```
 
-둘 다 앱을 띄우지 않고, 포트를 열지 않고, 권한도 쓰지 않습니다.
+앞의 둘은 앱을 띄우지 않고, 포트를 열지 않고, 권한도 쓰지 않습니다.
+`pairing-server.test.js` 는 `HTTPWebSocketConnection`·`Pairing` 을 검사용 서버로 컴파일해 `127.0.0.1` 의 빈 포트에 잠깐 띄웁니다. 입력 주입·화면 미러·메뉴바는 넣지 않아서 맥을 조작하지 않고, 8765 포트도 쓰지 않습니다.
 
 ## Architecture
 
@@ -179,6 +181,9 @@ MacHelper/Sources/        Swift menu-bar helper
   EventInjector.swift       CGEvent mouse/keyboard/scroll + text + macros
   ScreenStreamer.swift      화면 미러링(ScreenCaptureKit → JPEG → WS, macOS 14+)
   Pairing.swift             선택형 PIN 페어링(쿠키)
+  PinThrottle.swift         PIN 입력 횟수 제한(주소별 잠금 + 전체 상한)
+  OriginCheck.swift         WebSocket Origin 검사
+  PairForm.swift            POST /pair 본문 해석
   AppList / DeckStore       installed-app scan, deck persistence
 MacHelper/Web/            Web client (served to the phone)
   index.html / style.css / app.js   vanilla, no framework
@@ -230,7 +235,7 @@ dotnet run --project .\WindowsHelper\src\MacPilot.Windows
 
 ## 보안 모델
 
-아래는 macOS 헬퍼 코드(`HelperServer`·`HTTPWebSocketConnection`·`Pairing`) 기준입니다. Windows 헬퍼는 [docs/WINDOWS.md](docs/WINDOWS.md) 의 «보안» 절을 보세요.
+아래는 macOS 헬퍼 코드(`HelperServer`·`HTTPWebSocketConnection`·`Pairing`) 기준입니다. Windows 헬퍼는 [docs/WINDOWS.md](docs/WINDOWS.md) 의 **보안** 절을 보세요. 아래의 PIN 횟수 제한·POST 본문·Origin 검사는 아직 macOS 헬퍼에만 있습니다.
 
 ### 누가 접속할 수 있나
 - 헬퍼는 포트 **8765** 를 맥의 **모든 네트워크 인터페이스**에서 엽니다. 특정 주소로 묶지 않습니다.
@@ -246,19 +251,33 @@ dotnet run --project .\WindowsHelper\src\MacPilot.Windows
 - 덱 읽기·덮어쓰기(`~/Library/Application Support/MacPilot/deck.json`), 설치된 앱 목록 보기
 - 화면 미러링(화면 기록 권한을 준 경우): 맥 화면 보기와 그 위 클릭
 
+### WebSocket Origin 검사 (항상 켜짐)
+- 브라우저는 WebSocket 을 열 때 그 페이지의 주소(`Origin`)를 함께 보냅니다. 헬퍼는 `Origin` 의 호스트가 `Host` 헤더의 호스트와 같을 때만 연결하고, 다르면 403 으로 끊습니다.
+- 웹 화면은 자기를 내려받은 주소로 WebSocket 을 열기 때문에 LAN IP, `*.local` 이름, Tailscale IP, MagicDNS 이름 어느 쪽으로 열어도 그대로 통과합니다. 포트는 비교하지 않습니다.
+- 그래서 맥이나 같은 네트워크 기기의 브라우저에 열린 **다른 웹 페이지**가 `ws://<맥 주소>:8765/ws` 로 붙는 것은 막힙니다. `Origin` 이 `null` 인 경우(파일로 연 페이지 등)도 막습니다.
+- `Origin` 을 보내지 않는 요청은 허용합니다. 브라우저가 아닌 프로그램이고, 이런 프로그램은 `Origin` 을 마음대로 적을 수 있어서 막아도 소용이 없습니다. 이런 접속은 PIN 페어링으로 막습니다.
+
 ### PIN 페어링 (기본 꺼짐)
 메뉴바 앱의 **PIN 페어링** 스위치로 켭니다. 켜면 이렇게 동작합니다.
 - 6자리 PIN 이 만들어져 메뉴바에 보입니다. 쿠키가 없는 브라우저는 웹 화면 대신 PIN 입력 페이지를 받고, WebSocket 연결은 바로 끊깁니다.
+- PIN 은 `POST /pair` 요청의 본문으로 보냅니다. 주소에 실리지 않으므로 브라우저 방문 기록이나 프록시 로그에 남지 않습니다. `GET /pair?pin=…` 처럼 주소에 PIN 을 넣어도 서버는 읽지 않습니다.
 - PIN 이 맞으면 `mp_auth` 쿠키를 줍니다(`HttpOnly`, `SameSite=Lax`, 1년). 이후 같은 브라우저는 다시 묻지 않습니다. PIN 비교는 길이가 같으면 끝까지 비교하는 방식(상수 시간)입니다.
-- 쿠키 값은 PIN 에서 SHA-256 으로 만든 값이라 서버를 다시 켜도 페어링이 유지됩니다. **새 PIN** 을 누르면 모든 기기의 쿠키가 무효가 됩니다.
-- 스위치를 켜거나 새 PIN 을 만들면 지금 붙어 있는 연결을 모두 끊습니다.
+- 쿠키 값은 맥에만 있는 32바이트 비밀 키와 PIN 으로 만든 HMAC-SHA256 입니다. 서버를 다시 켜도 값이 같아 페어링이 유지되고, 비밀 키를 모르면 PIN 을 몰라도 쿠키 값을 미리 계산해 대입하는 방법이 통하지 않습니다. 이 방식으로 바뀐 뒤 처음 한 번은 이미 페어링한 기기도 PIN 을 다시 넣어야 합니다.
+- **새 PIN** 을 누르면 모든 기기의 쿠키가 무효가 됩니다. 스위치를 켜거나 새 PIN 을 만들면 지금 붙어 있는 연결을 모두 끊습니다.
+
+### PIN 입력 횟수 제한
+- **주소별**: 같은 주소에서 5번 틀리면 30초 동안 PIN 을 받지 않습니다. 풀린 뒤 또 틀리면 잠금 시간이 두 배씩 늘어납니다(30초, 1분, 2분, … 최대 15분). 맞히면 그 주소의 기록을 지웁니다.
+- **전체**: 최근 1시간 동안 모든 주소의 오답을 합쳐 30번이 되면, 가장 오래된 오답이 1시간을 넘길 때까지 **모든 주소**의 PIN 입력을 받지 않습니다. 주소를 바꿔 가며 시도해도 시간당 30번을 넘지 못합니다.
+- 잠긴 동안에는 PIN 이 맞아도 확인하지 않고 `429 Too Many Requests` 와 `Retry-After` 를 돌려줍니다. 화면에는 몇 초(분) 뒤에 다시 할 수 있는지 나옵니다.
+- 전체 잠금에 걸려 주인도 들어가지 못하면 메뉴바에서 **새 PIN** 을 누릅니다. 새 PIN 을 만들면 오답 기록이 모두 지워집니다.
+- 기록은 메모리에만 있어서 헬퍼를 다시 켜면 지워집니다. Tailscale Serve 같은 프록시 뒤에서는 모든 접속이 같은 주소로 보이므로 주소별 잠금이 모든 기기에 함께 걸립니다.
 
 ### 알려진 한계
-- **PIN 입력 횟수 제한이 없습니다.** 6자리라 경우의 수는 100만 개이고, 같은 네트워크에서 계속 시도하면 맞힐 수 있습니다.
-- PIN 은 `GET /pair?pin=…` 주소에 실려 가므로 브라우저 방문 기록에 남을 수 있습니다. PIN 과 페어링 여부는 맥의 앱 설정(UserDefaults)에 평문으로 저장됩니다.
-- PIN 을 아는 사람은 쿠키 값을 직접 계산할 수 있습니다. 평문 HTTP 라서 같은 Wi-Fi 에서 쿠키를 엿들으면 그 쿠키로 접속할 수 있습니다.
-- WebSocket 연결 때 `Origin` 헤더를 확인하지 않습니다. 페어링이 꺼져 있으면 맥이나 같은 네트워크 기기의 브라우저에서 열린 **다른 웹 페이지**도 `ws://<맥 주소>:8765/ws` 로 연결해 입력을 보낼 수 있습니다.
+- 평문 HTTP 라서 같은 Wi-Fi 에서 패킷을 볼 수 있는 사람은 쿠키를 엿들을 수 있고, 그 쿠키로 접속할 수 있습니다. Tailscale 주소로 접속하면 이 구간이 암호화됩니다.
+- PIN, 쿠키용 비밀 키, 페어링 여부는 맥의 앱 설정(UserDefaults)에 평문으로 저장됩니다. 맥의 사용자 계정에 접근할 수 있는 프로그램은 읽을 수 있습니다.
+- 페어링이 꺼져 있으면 Origin 검사만으로는 DNS 리바인딩(공격자 도메인이 맥의 IP 를 가리키게 바꾸는 방법)을 막지 못합니다. 이 경우 `Host` 와 `Origin` 이 모두 공격자 도메인이라 검사를 통과합니다. 페어링을 켜면 쿠키가 원래 주소에만 묶여 있어 막힙니다.
 - 미러 프레임은 지금 미러 탭을 연 모든 기기에 같이 갑니다.
+- Windows 헬퍼는 아직 `GET /pair?pin=…` 을 쓰고, 위의 횟수 제한·Origin 검사가 없습니다.
 
 ### 맥 쪽 권한과 기록
 - **손쉬운 사용** 권한: 입력 주입(CGEvent)에 필요합니다. 미러가 아닌 모든 조작이 이 권한으로 동작합니다.
@@ -269,7 +288,10 @@ dotnet run --project .\WindowsHelper\src\MacPilot.Windows
 ### 권장 설정
 - 집처럼 믿을 수 있는 네트워크가 아니면 **PIN 페어링을 켭니다.** 강의장·카페 Wi-Fi 에서는 꼭 켭니다.
 - 밖에서 쓸 때는 포트 포워딩 대신 Tailscale 주소를 씁니다.
-- 안 쓸 때는 헬퍼를 멈춥니다. `deploy.sh` 로 상시 서버를 설치했다면 메뉴바 «종료» 뒤에 launchd 가 다시 켜므로 `launchctl bootout` 으로 멈춥니다([SERVER.md](SERVER.md)).
+- 안 쓸 때는 헬퍼를 멈춥니다. `deploy.sh` 로 상시 서버를 설치했다면 메뉴바 **종료** 뒤에 launchd 가 다시 켜므로 `launchctl bootout` 으로 멈춥니다([SERVER.md](SERVER.md)).
+
+### 보안 문제 제보
+보안 문제는 GitHub 저장소의 Security 탭 → Report a vulnerability(비공개 제보)로 알려 주세요.
 
 ## Credits & Attribution
 
