@@ -1,5 +1,6 @@
 // PIN 페어링 보강 검사: 횟수 제한(PinThrottle), Pairing.attempt.
 // 실행: tests/swift/run.sh
+import CryptoKit
 import Foundation
 
 var failures = 0
@@ -96,7 +97,24 @@ do {
     check(Pairing.message(for: .locked(retryAfter: 600, global: true))?.contains("10분") == true, "긴 잠금은 분 단위로 안내한다")
 }
 
+// MARK: - 쿠키 값
+
+do {
+    let a = Pairing(pin: "123456", enabled: true)
+    let b = Pairing(pin: "123456", enabled: true)
+    check(a.currentToken().count == 64, "쿠키 값은 64자리 16진수")
+    check(a.currentToken() != b.currentToken(), "같은 PIN 이라도 비밀 키가 다르면 쿠키 값이 다르다")
+    let pinOnly = SHA256.hash(data: Data("macpilot-pair-v1:123456".utf8)).map { String(format: "%02x", $0) }.joined()
+    check(a.currentToken() != pinOnly, "PIN 만으로 계산한 예전 방식 값과 다르다")
+    check(a.isAuthorized(cookieToken: a.currentToken()), "발급한 쿠키는 통과한다")
+    check(!a.isAuthorized(cookieToken: pinOnly), "PIN 만으로 계산한 값은 통과하지 못한다")
+    let before = a.currentToken()
+    a.regeneratePin()
+    check(!a.isAuthorized(cookieToken: before), "새 PIN 을 만들면 예전 쿠키는 무효")
+}
+
 // MARK: - POST /pair 본문 해석
+
 
 do {
     func body(_ s: String) -> Data { Data(s.utf8) }

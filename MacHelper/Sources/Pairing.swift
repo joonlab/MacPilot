@@ -4,7 +4,8 @@ import Foundation
 /// 선택적 PIN 페어링. **기본 비활성**(이전과 동일하게 같은 Wi-Fi면 누구나 접속).
 /// 활성화하면 폰이 PIN 을 1회 입력(`POST /pair` 본문) → 서버가 쿠키(`mp_auth`)를 발급한다. 같은 오리진이라
 /// 브라우저가 `/ws` 핸드셰이크에도 쿠키를 자동 첨부 → **웹 클라이언트는 무변경**.
-/// 토큰은 PIN 에서 파생(stateless)되어 서버 재시작에도 페어링이 유지된다.
+/// 쿠키 값은 맥에만 있는 비밀 키와 PIN 으로 만든 HMAC 이다. 서버를 다시 켜도 같은 값이라 페어링이 유지되고,
+/// 비밀 키를 모르는 사람은 100만 개 PIN 마다 쿠키 값을 미리 계산해 대입할 수 없다(PIN 횟수 제한을 우회 못 함).
 final class Pairing {
     static let cookieName = "mp_auth"
 
@@ -12,6 +13,7 @@ final class Pairing {
     private var _enabled: Bool
     private var _pin: String
     private var _token: String
+    private let secret: SymmetricKey
     private let defaults: UserDefaults?
     /// PIN 입력 횟수 제한(주소별 잠금 + 전체 상한). 새 PIN 을 만들면 초기화된다.
     let throttle: PinThrottle
@@ -28,13 +30,20 @@ final class Pairing {
         defaults = d
         self.throttle = throttle
         _enabled = d.bool(forKey: "pairingEnabled")
+        if let b64 = d.string(forKey: "pairingSecret"), let raw = Data(base64Encoded: b64), raw.count == 32 {
+            secret = SymmetricKey(data: raw)
+        } else {
+            let key = SymmetricKey(size: .bits256)
+            secret = key
+            d.set(key.withUnsafeBytes { Data($0) }.base64EncodedString(), forKey: "pairingSecret")
+        }
         if let saved = d.string(forKey: "pairingPin"), saved.count == 6 {
             _pin = saved
         } else {
             _pin = Pairing.generatePin()
             d.set(_pin, forKey: "pairingPin")
         }
-        _token = Pairing.token(for: _pin)
+        _token = Pairing.token(for: _pin, secret: secret)
     }
 
     /// 검사용: 설정 파일(UserDefaults)을 읽거나 쓰지 않는다.
@@ -43,7 +52,8 @@ final class Pairing {
         self.throttle = throttle
         _enabled = enabled
         _pin = pin
-        _token = Pairing.token(for: pin)
+        secret = SymmetricKey(size: .bits256)
+        _token = Pairing.token(for: pin, secret: secret)
     }
 
     var enabled: Bool { lock.lock(); defer { lock.unlock() }; return _enabled }
@@ -56,7 +66,7 @@ final class Pairing {
 
     func regeneratePin() {
         let p = Pairing.generatePin()
-        lock.lock(); _pin = p; _token = Pairing.token(for: p); lock.unlock()
+        lock.lock(); _pin = p; _token = Pairing.token(for: p, secret: secret); lock.unlock()
         defaults?.set(p, forKey: "pairingPin")
         throttle.reset()   // 새 PIN 이면 이전 오답 기록은 의미가 없다(전체 잠금도 풀린다)
     }
@@ -66,9 +76,9 @@ final class Pairing {
         String(format: "%06d", Int.random(in: 0 ..< 1_000_000))
     }
 
-    private static func token(for pin: String) -> String {
-        let digest = SHA256.hash(data: Data(("macpilot-pair-v1:" + pin).utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+    private static func token(for pin: String, secret: SymmetricKey) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(("macpilot-pair-v2:" + pin).utf8), using: secret)
+        return mac.map { String(format: "%02x", $0) }.joined()
     }
 
     /// 성공한 PIN 입력 후 쿠키에 넣을 토큰
