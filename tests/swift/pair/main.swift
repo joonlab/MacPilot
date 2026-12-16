@@ -97,6 +97,28 @@ do {
     check(Pairing.message(for: .locked(retryAfter: 600, global: true))?.contains("10분") == true, "긴 잠금은 분 단위로 안내한다")
 }
 
+// MARK: - 동시에 들어온 시도
+
+do {
+    // 연결마다 다른 스레드에서 attempt 가 돈다. 동시에 보낸 오답들도 주소별 5번 안에서 막혀야 한다
+    let p = Pairing(pin: "123456", enabled: true)
+    let results = NSLock()
+    var wrong = 0, locked = 0
+    DispatchQueue.concurrentPerform(iterations: 400) { _ in
+        let r = p.attempt(pin: "000000", client: "burst")
+        results.lock()
+        if case .wrong = r { wrong += 1 } else if case .locked = r { locked += 1 }
+        results.unlock()
+    }
+    check(wrong == 4 && locked == 396, "동시에 400번 틀려도 PIN 을 비교한 오답은 4번, 5번째부터 잠긴다 (wrong=\(wrong))")
+    let q = Pairing(pin: "123456", enabled: true)
+    var compared = 0
+    DispatchQueue.concurrentPerform(iterations: 400) { i in
+        if case .wrong = q.attempt(pin: "000000", client: "c\(i)") { results.lock(); compared += 1; results.unlock() }
+    }
+    check(compared <= 30, "주소를 바꿔 동시에 보내도 전체 상한 30번을 넘지 않는다 (compared=\(compared))")
+}
+
 // MARK: - 쿠키 값
 
 do {

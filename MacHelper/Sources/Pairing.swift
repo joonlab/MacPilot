@@ -10,6 +10,9 @@ final class Pairing {
     static let cookieName = "mp_auth"
 
     private let lock = NSLock()
+    /// `attempt` 의 확인→비교→기록을 한 덩어리로 묶는다. 연결마다 다른 스레드에서 돌므로, 묶지 않으면
+    /// 동시에 보낸 요청들이 모두 `check` 를 통과한 뒤에야 오답이 기록되어 횟수 제한을 넘길 수 있다.
+    private let attemptLock = NSLock()
     private var _enabled: Bool
     private var _pin: String
     private var _token: String
@@ -91,6 +94,7 @@ final class Pairing {
 
     /// 횟수 제한을 거쳐 PIN 을 확인한다. 잠겨 있으면 PIN 을 비교하지 않는다.
     func attempt(pin candidate: String?, client: String) -> Attempt {
+        attemptLock.lock(); defer { attemptLock.unlock() }
         if case let .locked(after, global) = throttle.check(client: client) {
             return .locked(retryAfter: after, global: global)
         }

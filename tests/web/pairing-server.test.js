@@ -227,3 +227,14 @@ test("5번 틀리면 잠기고, 잠긴 동안에는 맞는 PIN 도 받지 않으
   const after = await postPin(port, PIN);
   assert.equal(after.status, 303, "잠금이 풀리면 맞는 PIN 으로 들어간다");
 });
+
+test("동시에 보낸 오답들도 주소별 5번 안에서 막힌다", async (t) => {
+  const port = await startServer(t, { MP_TEST_LOCK_SEC: "30" }); if (!port) return;
+  const rs = await Promise.all(Array.from({ length: 40 }, () => postPin(port, WRONG)));
+  const compared = rs.filter((r) => r.status === 403).length;
+  const locked = rs.filter((r) => r.status === 429).length;
+  assert.equal(compared + locked, 40, "모든 응답이 403 또는 429");
+  assert.ok(compared <= 4, `PIN 을 비교한 오답은 4번까지(실제 ${compared})`);
+  const ok = await postPin(port, PIN);
+  assert.equal(ok.status, 429, "잠긴 동안에는 맞는 PIN 도 받지 않는다");
+});
