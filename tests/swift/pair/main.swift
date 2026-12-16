@@ -96,5 +96,22 @@ do {
     check(Pairing.message(for: .locked(retryAfter: 600, global: true))?.contains("10분") == true, "긴 잠금은 분 단위로 안내한다")
 }
 
+// MARK: - POST /pair 본문 해석
+
+do {
+    func body(_ s: String) -> Data { Data(s.utf8) }
+    check(PairForm.pin(fromBody: body("pin=123456")) == "123456", "pin=… 을 읽는다")
+    check(PairForm.pin(fromBody: body("x=1&pin=654321&y=2")) == "654321", "다른 칸 사이에서도 읽는다")
+    check(PairForm.pin(fromBody: body("pin=%31%32%33%34%35%36")) == "123456", "퍼센트 인코딩을 푼다")
+    check(PairForm.pin(fromBody: body("pin=+123456+")) == "123456", "+ 는 공백으로 보고 앞뒤 공백을 지운다")
+    check(PairForm.pin(fromBody: body("pin=")) == "", "빈 값은 빈 문자열")
+    check(PairForm.pin(fromBody: body("pinx=123456")) == nil, "이름이 다르면 읽지 않는다")
+    check(PairForm.pin(fromBody: Data()) == nil, "빈 본문은 nil")
+    check(PairForm.pin(fromBody: Data([0xff, 0xfe])) == nil, "UTF-8 이 아니면 nil")
+    check(Pairing.pairPageHTML(message: nil).contains(#"method="post""#), "PIN 페이지는 POST 로 보낸다")
+    check(!Pairing.pairPageHTML(message: nil).contains(#"method="get""#), "PIN 페이지는 GET 으로 보내지 않는다")
+    check(Pairing.pairPageHTML(message: "<b>").contains("&lt;b>"), "안내 문구의 < 는 이스케이프한다")
+}
+
 print(failures == 0 ? "all passed" : "\(failures) failed")
 exit(failures == 0 ? 0 : 1)

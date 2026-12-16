@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// 선택적 PIN 페어링. **기본 비활성**(이전과 동일하게 같은 Wi-Fi면 누구나 접속).
-/// 활성화하면 폰이 PIN 을 1회 입력 → 서버가 쿠키(`mp_auth`)를 발급한다. 같은 오리진이라
+/// 활성화하면 폰이 PIN 을 1회 입력(`POST /pair` 본문) → 서버가 쿠키(`mp_auth`)를 발급한다. 같은 오리진이라
 /// 브라우저가 `/ws` 핸드셰이크에도 쿠키를 자동 첨부 → **웹 클라이언트는 무변경**.
 /// 토큰은 PIN 에서 파생(stateless)되어 서버 재시작에도 페어링이 유지된다.
 final class Pairing {
@@ -167,7 +167,7 @@ final class Pairing {
         </style>
         </head>
         <body>
-          <form class="card" action="/pair" method="get" autocomplete="off">
+          <form class="card" action="/pair" method="post" autocomplete="off">
             <h1>MacPilot 연결</h1>
             <p>Mac 메뉴바에 표시된 PIN을 입력하세요.</p>
             <input name="pin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autofocus

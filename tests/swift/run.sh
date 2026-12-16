@@ -16,5 +16,6 @@ echo "# PIN 페어링"
 swiftc -o "$OUT/pair_test" \
   "$SRC/PinThrottle.swift" \
   "$SRC/Pairing.swift" \
+  "$SRC/PairForm.swift" \
   "$ROOT/tests/swift/pair/main.swift"
 "$OUT/pair_test"
