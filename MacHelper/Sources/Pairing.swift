@@ -12,9 +12,21 @@ final class Pairing {
     private var _enabled: Bool
     private var _pin: String
     private var _token: String
+    private let defaults: UserDefaults?
+    /// PIN 입력 횟수 제한(주소별 잠금 + 전체 상한). 새 PIN 을 만들면 초기화된다.
+    let throttle: PinThrottle
 
-    init() {
+    /// PIN 시도 결과
+    enum Attempt: Equatable {
+        case ok
+        case wrong(remaining: Int)
+        case locked(retryAfter: Int, global: Bool)
+    }
+
+    init(throttle: PinThrottle = PinThrottle()) {
         let d = UserDefaults.standard
+        defaults = d
+        self.throttle = throttle
         _enabled = d.bool(forKey: "pairingEnabled")
         if let saved = d.string(forKey: "pairingPin"), saved.count == 6 {
             _pin = saved
@@ -25,18 +37,28 @@ final class Pairing {
         _token = Pairing.token(for: _pin)
     }
 
+    /// 검사용: 설정 파일(UserDefaults)을 읽거나 쓰지 않는다.
+    init(pin: String, enabled: Bool, throttle: PinThrottle = PinThrottle()) {
+        defaults = nil
+        self.throttle = throttle
+        _enabled = enabled
+        _pin = pin
+        _token = Pairing.token(for: pin)
+    }
+
     var enabled: Bool { lock.lock(); defer { lock.unlock() }; return _enabled }
     var pin: String { lock.lock(); defer { lock.unlock() }; return _pin }
 
     func setEnabled(_ on: Bool) {
         lock.lock(); _enabled = on; lock.unlock()
-        UserDefaults.standard.set(on, forKey: "pairingEnabled")
+        defaults?.set(on, forKey: "pairingEnabled")
     }
 
     func regeneratePin() {
         let p = Pairing.generatePin()
         lock.lock(); _pin = p; _token = Pairing.token(for: p); lock.unlock()
-        UserDefaults.standard.set(p, forKey: "pairingPin")
+        defaults?.set(p, forKey: "pairingPin")
+        throttle.reset()   // 새 PIN 이면 이전 오답 기록은 의미가 없다(전체 잠금도 풀린다)
     }
 
     /// 6자리 PIN (암호학적 RNG)
@@ -55,6 +77,21 @@ final class Pairing {
     func verifyPin(_ candidate: String?) -> Bool {
         lock.lock(); let pin = _pin; lock.unlock()
         return Pairing.constantTimeEqual(candidate, pin)
+    }
+
+    /// 횟수 제한을 거쳐 PIN 을 확인한다. 잠겨 있으면 PIN 을 비교하지 않는다.
+    func attempt(pin candidate: String?, client: String) -> Attempt {
+        if case let .locked(after, global) = throttle.check(client: client) {
+            return .locked(retryAfter: after, global: global)
+        }
+        if verifyPin(candidate) {
+            throttle.recordSuccess(client: client)
+            return .ok
+        }
+        if case let .locked(after, global) = throttle.recordFailure(client: client) {
+            return .locked(retryAfter: after, global: global)
+        }
+        return .wrong(remaining: throttle.remainingTries(client: client))
     }
 
     /// 요청 인가 여부. **비활성이면 항상 true(개방)** → 하위 호환.
@@ -84,9 +121,27 @@ final class Pairing {
         return diff == 0
     }
 
+    /// PIN 페이지에 보여줄 안내 문구
+    static func message(for attempt: Attempt) -> String? {
+        switch attempt {
+        case .ok: return nil
+        case let .wrong(remaining):
+            return remaining > 0
+                ? "PIN이 올바르지 않습니다. 잠기기 전까지 \(remaining)번 더 시도할 수 있습니다."
+                : "PIN이 올바르지 않습니다."
+        case let .locked(after, global):
+            let wait = after >= 120 ? "\((after + 59) / 60)분" : "\(after)초"
+            return global
+                ? "틀린 시도가 너무 많아 모든 기기의 PIN 입력을 잠시 막았습니다. \(wait) 뒤에 다시 시도하거나, Mac 메뉴바에서 새 PIN 을 만드세요."
+                : "틀린 시도가 너무 많습니다. \(wait) 뒤에 다시 시도하세요."
+        }
+    }
+
     /// 미인증 접속 시 보여줄 자체완결 PIN 입력 페이지(인라인 CSS, 재사용 웹 클라이언트 비의존).
-    static func pairPageHTML(error: Bool) -> String {
-        let err = error ? "PIN이 올바르지 않습니다. 다시 시도하세요." : ""
+    static func pairPageHTML(message: String?) -> String {
+        let err = (message ?? "")
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
         return """
         <!DOCTYPE html>
         <html lang="ko">

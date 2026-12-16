@@ -155,7 +155,7 @@ final class HTTPWebSocketConnection {
             }
             let token = Pairing.readCookie(headers["cookie"], name: Pairing.cookieName)
             if !pairing.isAuthorized(cookieToken: token) {
-                if isUpgrade { closeNow() } else { servePairPage(error: false) }
+                if isUpgrade { closeNow() } else { servePairPage(message: nil) }
                 return
             }
         }
@@ -168,6 +168,7 @@ final class HTTPWebSocketConnection {
     }
 
     /// `GET /pair?pin=######` 처리: 맞으면 쿠키 발급 후 "/" 로 리다이렉트, 틀리면 에러 페이지.
+    /// 같은 주소에서 계속 틀리면 잠근다(`PinThrottle`).
     private func handlePair(path: String) {
         var pin: String?
         if let query = path.split(separator: "?").dropFirst().first {
@@ -178,18 +179,40 @@ final class HTTPWebSocketConnection {
                 }
             }
         }
-        if let pairing, pairing.verifyPin(pin) {
+        guard let pairing else { servePairPage(message: nil); return }
+        respondToPairAttempt(pairing.attempt(pin: pin, client: clientAddress), pairing: pairing)
+    }
+
+    private func respondToPairAttempt(_ result: Pairing.Attempt, pairing: Pairing) {
+        switch result {
+        case .ok:
             let cookie = "\(Pairing.cookieName)=\(pairing.currentToken()); Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly"
-            let head = "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: \(cookie)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let head = "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: \(cookie)\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             sendRaw(head)
-        } else {
-            servePairPage(error: true)
+        case .wrong:
+            servePairPage(message: Pairing.message(for: result), status: "403 Forbidden")
+        case let .locked(after, _):
+            servePairPage(message: Pairing.message(for: result), status: "429 Too Many Requests",
+                          extraHeaders: "Retry-After: \(after)\r\n")
         }
     }
 
-    private func servePairPage(error: Bool) {
-        let body = Data(Pairing.pairPageHTML(error: error).utf8)
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+    /// 상대 주소(포트 제외). 주소별 잠금의 열쇠로 쓴다.
+    private var clientAddress: String {
+        if case let .hostPort(host, _) = connection.endpoint {
+            switch host {
+            case let .ipv4(a): return "\(a)"
+            case let .ipv6(a): return "\(a)"
+            case let .name(n, _): return n
+            @unknown default: return "\(host)"
+            }
+        }
+        return "unknown"
+    }
+
+    private func servePairPage(message: String?, status: String = "200 OK", extraHeaders: String = "") {
+        let body = Data(Pairing.pairPageHTML(message: message).utf8)
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\n\(extraHeaders)Cache-Control: no-store\r\nConnection: close\r\n\r\n"
         var response = Data(head.utf8)
         response.append(body)
         idleWork?.cancel()
