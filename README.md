@@ -220,6 +220,7 @@ dotnet run --project .\WindowsHelper\src\MacPilot.Windows
 | Screen brightness | ✅ | ⚠️ laptop panel only (WMI, best-effort) |
 | 3-finger gestures / pinch-zoom | ✅ | ⚠️ best-effort key mappings (Win+Tab / Ctrl+Win+←→ / Ctrl±) |
 | Screen mirroring (tap to click) | ✅ (macOS 14+) | ❌ |
+| `ping` → `pong` reply (round-trip time) | ✅ | ⚠️ added in code, **not built or tested yet** (no .NET SDK on the dev Mac) |
 | Always-on server | launchd | tray app (+ optional Startup shortcut, see scripts/) |
 | Optional PIN pairing | ✅ (menu toggle, off by default) | ✅ `--pin` (off by default; no client change) |
 | Inject into elevated/secure windows | n/a | ❌ blocked by Windows UIPI |

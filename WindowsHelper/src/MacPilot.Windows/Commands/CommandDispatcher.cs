@@ -31,6 +31,10 @@ public sealed class CommandDispatcher
         switch (cmd.T)
         {
             // ── control commands (intercepted before injection, like HelperServer) ──
+            case "ping":
+                // Round-trip time for the web client (mirror quality picker). Mirroring itself is macOS-only.
+                if (Protocol.PongReply(cmd.Id) is string pong) { reply(pong); return true; }
+                return false;
             case "getDeck":
                 reply(Protocol.DeckReply(_deck.LoadString()));
                 return true;

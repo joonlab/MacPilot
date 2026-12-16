@@ -19,6 +19,12 @@ public static class Protocol
         return "{\"t\":\"deck\",\"json\":" + json + "}";
     }
 
+    /// <summary>
+    /// pong reply to {"t":"ping","id":N}. Same shape as macOS InboundCommand.pongJSON. Returns null
+    /// when the ping has no id (no reply, same as macOS).
+    /// </summary>
+    public static string? PongReply(int? id) => id is int n ? "{\"t\":\"pong\",\"id\":" + n + "}" : null;
+
     /// <summary>apps reply. <paramref name="listJsonArray"/> is a JSON array string [{name,path,icon}, ...].</summary>
     public static string AppsReply(string listJsonArray)
     {
